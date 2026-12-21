@@ -619,3 +619,101 @@ def test_score_only_rows_that_cannot_fill_every_rank_stay_unscored():
     assert len(_rows_of(schedule, micro_batches=slice(None, num_trained))) == 6
     assert len(_rows_of(schedule, micro_batches=slice(num_trained, None))) == 2
     assert schedule.num_score_only_microbatches == 1
+
+
+def _assert_padded_schedule(schedule, *, dp_size, total_lengths, max_per_bin, expected_rows):
+    """Every rank runs the same micro-batch count; without the padding positions the partitions are disjoint and
+    cover ``expected_rows``; each padding micro-batch holds one copy of a row of its own step."""
+    real_rows: list[int] = []
+    for rank in range(dp_size):
+        partition = schedule.partitions[rank]
+        mbi = schedule.micro_batch_indices[rank]
+        assert len(mbi) == sum(schedule.num_microbatches), f"rank {rank}: micro-batch count mismatch"
+        assert [i for micro_batch in mbi for i in micro_batch] == list(range(len(partition)))
+        padding = set(schedule.padding_positions[rank])
+        for micro_batch in mbi:
+            if padding & set(micro_batch):
+                assert len(micro_batch) == 1, f"rank {rank}: a padding row shares a micro-batch"
+            elif sum(total_lengths[partition[i]] for i in micro_batch) > max_per_bin:
+                assert len(micro_batch) == 1
+        real_rows += [row for position, row in enumerate(partition) if position not in padding]
+    assert sorted(real_rows) == sorted(expected_rows), "real rows must be disjoint and cover the step"
+
+
+@pytest.mark.parametrize("num_rows", [3, 5, 129, 131])
+def test_an_odd_count_of_rows_that_each_fill_a_micro_batch_is_padded_to_every_rank(num_rows):
+    """Every row is longer than the token cap, so none can share or split a micro-batch: an odd count used to
+    assert. One zero-loss copy of the shortest row gives the short rank its micro-batch."""
+    rng = random.Random(num_rows)
+    total_lengths = [rng.randint(20_000, 90_000) for _ in range(num_rows)]
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=8192)
+
+    schedule = build_dp_schedule(
+        args, make_tp(dp_size=2), total_lengths, global_batch_size=num_rows, rollout_indices=list(range(num_rows))
+    )
+
+    assert schedule.num_microbatches == [(num_rows + 1) // 2]
+    assert schedule.num_rollouts == [num_rows]
+    assert schedule.num_trained_rollouts == [num_rows]
+    assert sum(len(positions) for positions in schedule.padding_positions) == 1
+    shortest = min(range(num_rows), key=lambda row: (total_lengths[row], row))
+    rank = next(r for r in range(2) if schedule.padding_positions[r])
+    assert schedule.partitions[rank][schedule.padding_positions[rank][0]] == shortest
+    _assert_padded_schedule(
+        schedule, dp_size=2, total_lengths=total_lengths, max_per_bin=8192, expected_rows=range(num_rows)
+    )
+
+
+@pytest.mark.parametrize("dp_size", [2, 4])
+@pytest.mark.parametrize("seed", range(5))
+def test_split_rollouts_of_long_rows_pad_each_step_to_the_dp_size(dp_size, seed):
+    """Agentic rollouts: 64 rollouts per step, a few split into 2-4 rows that each fill a micro-batch, so a
+    step's row count is rarely a multiple of the DP size. Each step pads only to the next multiple."""
+    rng = random.Random(seed)
+    rollout_indices = []
+    for rollout in range(128):
+        rollout_indices += [rollout] * (rng.choice([2, 3, 4]) if rng.random() < 0.05 else 1)
+    total_lengths = [rng.randint(20_000, 131_072) for _ in rollout_indices]
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=8192, balance_data=True)
+
+    schedule = build_dp_schedule(
+        args, make_tp(dp_size=dp_size), total_lengths, global_batch_size=64, rollout_indices=rollout_indices
+    )
+
+    assert schedule.num_rollouts == [64, 64]
+    step_rows = [sum(1 for rid in rollout_indices if rid < 64), sum(1 for rid in rollout_indices if rid >= 64)]
+    assert schedule.num_microbatches == [-(-rows // dp_size) for rows in step_rows]
+    num_padding = sum(len(positions) for positions in schedule.padding_positions)
+    assert num_padding == sum(-rows % dp_size for rows in step_rows)
+    _assert_padded_schedule(
+        schedule,
+        dp_size=dp_size,
+        total_lengths=total_lengths,
+        max_per_bin=8192,
+        expected_rows=range(len(rollout_indices)),
+    )
+
+
+def test_padding_fills_every_virtual_stage_group():
+    """Under VPP the count is a multiple of dp_size * microbatch_group_size_per_vp_stage: 5 rows -> 8."""
+    total_lengths = [100] * 5
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=10)
+    tp = make_tp(dp_size=2, vpp_size=2, microbatch_group_size_per_vp_stage=2)
+
+    schedule = build_dp_schedule(args, tp, total_lengths, global_batch_size=5, rollout_indices=list(range(5)))
+
+    assert schedule.num_microbatches == [4]
+    assert sum(len(positions) for positions in schedule.padding_positions) == 3
+    _assert_padded_schedule(schedule, dp_size=2, total_lengths=total_lengths, max_per_bin=10, expected_rows=range(5))
+
+
+def test_rows_that_can_be_split_need_no_padding():
+    """Short rows split into enough micro-batches, so nothing is padded."""
+    total_lengths = [3] * 7
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=10)
+
+    schedule = build_dp_schedule(
+        args, make_tp(dp_size=2), total_lengths, global_batch_size=7, rollout_indices=list(range(7))
+    )
+
+    assert schedule.padding_positions == [[], []]

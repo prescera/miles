@@ -47,6 +47,9 @@ class DPSchedule(NamedTuple):
     num_score_only_microbatches: int
     # rollouts with at least one row in any micro-batch, which the per-rollout rollout/* means average over
     num_scored_rollouts: int
+    # (num_ranks, num_padding_rows): positions in partitions[rank] that repeat a row only to give every rank the
+    # same micro-batch count; the trainer must see them with an all-zero loss mask
+    padding_positions: list[list[int]]
 
 
 @functools.cache
@@ -132,6 +135,7 @@ def build_dp_schedule(
 
     partitions: list[list[int]] = [[] for _ in range(dp_size)]
     micro_batch_indices: list[list[list[int]]] = [[] for _ in range(dp_size)]
+    padding_positions: list[list[int]] = [[] for _ in range(dp_size)]
     num_microbatches: list[int] = []
     num_trained_rollouts: list[int] = []
     untrained_indices: list[int] = []
@@ -157,6 +161,7 @@ def build_dp_schedule(
         )
 
         balance_by_flops = args.balance_by_flops
+        padding_bins: set[int] = set()
         # Shared by FLOPs-balanced packing and FLOPs-balanced distribution below.
         workloads = _calculate_workloads(step_lengths, args) if balance_by_flops else None
         if args.use_dynamic_batch_size:
@@ -175,10 +180,20 @@ def build_dp_schedule(
             target = max((len(step_micro_batches) + align_to - 1) // align_to * align_to, align_to)
             if target != len(step_micro_batches):
                 expand_bins_by_splitting(step_micro_batches, target, step_lengths)
-                assert len(step_micro_batches) == target, (
-                    f"dynamic path: could only produce {len(step_micro_batches)} micro-batches after maximal "
-                    f"splitting; need {target}. step {step_i} has {len(sample_indices)} samples, below the "
-                    f"alignment threshold ({align_to})."
+            # Rows that each fill a micro-batch cannot be split further (every row longer than the token cap and a
+            # row count that is not a multiple of align_to): pad with micro-batches repeating the step's shortest
+            # row with an all-zero loss mask. They add nothing to the loss and leave the rollout count unchanged;
+            # only what a forward feeds outside the loss (router auxiliary losses, MTP heads, the per-token loss's
+            # count of one token per fully masked row; see _sample_without_loss_has_no_gradient) sees the copy.
+            num_padding = target - len(step_micro_batches)
+            if num_padding:
+                shortest = min(range(len(step_lengths)), key=lambda i: (step_lengths[i], i))
+                padding_bins = set(range(len(step_micro_batches), target))
+                step_micro_batches += [[shortest] for _ in range(num_padding)]
+                logger.info(
+                    f"step {step_i}: {len(sample_indices)} rows fill only {target - num_padding} micro-batches; "
+                    f"padded to {target} (a multiple of {align_to}) with {num_padding} zero-loss copies of a "
+                    f"{step_lengths[shortest]}-token row"
                 )
         else:
             # Fixed-size chunks of micro_batch_size samples.
@@ -215,6 +230,8 @@ def build_dp_schedule(
             for k in micro_batch_ids:
                 micro_batch = step_micro_batches[k]
                 local_start = len(partitions[rank])
+                if k in padding_bins:
+                    padding_positions[rank].append(local_start)
                 partitions[rank].extend(sample_indices[i] for i in micro_batch)
                 micro_batch_indices[rank].append(list(range(local_start, local_start + len(micro_batch))))
 
@@ -243,4 +260,5 @@ def build_dp_schedule(
         num_trained_rollouts=num_trained_rollouts,
         num_score_only_microbatches=num_score_only_microbatches,
         num_scored_rollouts=len({rollout_indices[pos] for partition in partitions for pos in partition}),
+        padding_positions=padding_positions,
     )
