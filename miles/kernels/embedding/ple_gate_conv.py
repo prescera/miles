@@ -5,6 +5,7 @@ Token indices use int64 before width multiplication, including convolution neigh
 """
 
 import math
+import os
 
 import torch
 import triton
@@ -349,45 +350,61 @@ class _PLEGateConv(torch.autograd.Function):
                 BLOCK_W=BW,
             )
 
-        x_hat = (gated.view(T, n, C) * rstdc.unsqueeze(-1)).view(T, W)
-        dwc = (dnormed * x_hat).sum(dim=0).to(wc.dtype)
+        del normed  # only the conv backward reads it
+        # Token chunks bound the [T, W] fp32 temporaries of the weight-grad sums and the gate backward.
+        chunk = max(1, int(os.environ.get("PLE_BWD_CHUNK_TOKENS", 4096)))
+        dwc32 = torch.zeros(W, dtype=torch.float32, device=dev)
+        for s0 in range(0, T, chunk):
+            s1 = min(T, s0 + chunk)
+            x_hat = (gated[s0:s1].view(-1, n, C) * rstdc[s0:s1].unsqueeze(-1)).view(-1, W)
+            dwc32 += (dnormed[s0:s1] * x_hat).sum(dim=0)
+        del x_hat
+        dwc = dwc32.to(wc.dtype)
         dgated_norm = torch.empty(T, W, dtype=torch.float32, device=dev)
         if T > 0:
             grouped_rmsnorm_bwd_kernel[(T * n,)](
                 gated, wc, rstdc, dnormed, dgated_norm, T, N=n, C=C, BLOCK_C=block_c(C)
             )
         dgated += dgated_norm
+        del dgated_norm, dnormed, gated  # the gate backward reads only dgated and the saved inputs
 
         dkey = torch.empty_like(key)
         dquery = torch.empty_like(hc_state)
-        dvalue_pern = torch.empty(T, n, C, dtype=torch.float32, device=dev)
-        dwk_part = torch.empty(T, W, dtype=torch.float32, device=dev)
-        dwq_part = torch.empty(T, W, dtype=torch.float32, device=dev)
-        if T > 0:
-            _ple_gate_bwd_kernel[(T * n,)](
-                dgated,
-                key,
-                hc_state,
-                value,
+        dvalue = torch.empty(T, C, dtype=value.dtype, device=dev)
+        dwk32 = torch.zeros(W, dtype=torch.float32, device=dev)
+        dwq32 = torch.zeros(W, dtype=torch.float32, device=dev)
+        for s0 in range(0, T, chunk):
+            s1 = min(T, s0 + chunk)
+            tc = s1 - s0
+            dvalue_pern = torch.empty(tc, n, C, dtype=torch.float32, device=dev)
+            dwk_part = torch.empty(tc, W, dtype=torch.float32, device=dev)
+            dwq_part = torch.empty(tc, W, dtype=torch.float32, device=dev)
+            _ple_gate_bwd_kernel[(tc * n,)](
+                dgated[s0:s1],
+                key[s0:s1],
+                hc_state[s0:s1],
+                value[s0:s1],
                 wk,
                 wq,
-                gate,
-                rstdk,
-                rstdq,
-                dkey,
-                dquery,
+                gate[s0:s1],
+                rstdk[s0:s1],
+                rstdq[s0:s1],
+                dkey[s0:s1],
+                dquery[s0:s1],
                 dvalue_pern,
                 dwk_part,
                 dwq_part,
-                T,
+                tc,
                 N=n,
                 C=C,
                 SQRTC=math.sqrt(C),
                 BLOCK_C=block_c(C),
             )
-        dvalue = dvalue_pern.sum(dim=1).to(value.dtype)
-        dwk = dwk_part.sum(dim=0).to(wk.dtype)
-        dwq = dwq_part.sum(dim=0).to(wq.dtype)
+            dvalue[s0:s1] = dvalue_pern.sum(dim=1).to(value.dtype)
+            dwk32 += dwk_part.sum(dim=0)
+            dwq32 += dwq_part.sum(dim=0)
+        dwk = dwk32.to(wk.dtype)
+        dwq = dwq32.to(wq.dtype)
         dconv_w = dconvw.view(W, 1, Kk).to(conv_w_dtype)
 
         return (dquery, dkey, dvalue, dwk, dwq, dwc, dconv_w, None, None, None, None)
