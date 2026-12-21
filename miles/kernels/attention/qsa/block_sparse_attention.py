@@ -82,7 +82,7 @@ def _qsa_bs_fwd_kernel(
         # which need not be a multiple of BLK
         blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
         sel = tl.load(
-            SEL + offs_q[:, None] * stride_st + blk,
+            SEL + offs_q[:, None].to(tl.int64) * stride_st + blk,  # int64: T * num_blocks exceeds 2^31 above ~92k tokens
             mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
             other=0,
         )
@@ -191,7 +191,7 @@ def _qsa_bs_dq_kernel(
         # per-token block lookup, as in the forward kernel
         blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
         sel = tl.load(
-            SEL + offs_q[:, None] * stride_st + blk,
+            SEL + offs_q[:, None].to(tl.int64) * stride_st + blk,  # int64: T * num_blocks exceeds 2^31 above ~92k tokens
             mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
             other=0,
         )
@@ -295,7 +295,7 @@ def _qsa_bs_dkdv_kernel(
 
         blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
         sel = tl.load(
-            SEL + offs_q[:, None] * stride_st + blk,
+            SEL + offs_q[:, None].to(tl.int64) * stride_st + blk,  # int64: T * num_blocks exceeds 2^31 above ~92k tokens
             mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
             other=0,
         )
