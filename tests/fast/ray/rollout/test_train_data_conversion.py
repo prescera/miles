@@ -1230,6 +1230,26 @@ class TestSplitTrainDataByDpScheduled:
                 total = sum(lengths[partition[i]] for i in mbs)
                 assert total <= 6 or len(mbs) == 1
 
+    def test_padding_rows_reach_the_trainer_with_no_loss_mask(self):
+        """3 rows longer than the token cap cannot give 2 ranks equal micro-batch counts: the short rank gets a
+        copy of the shortest row with an all-zero loss mask, and every real row keeps its own mask."""
+        args = make_args(balance_data=False, micro_batch_size=1, use_dynamic_batch_size=True, max_tokens_per_gpu=4)
+        lengths = [9, 7, 8]
+        data = _make_split_data(3, lengths=lengths)
+        data["dynamic_global_batch_size"] = 3
+
+        shards = split_train_data_by_dp_scheduled_raw(args=args, data=data, train_parallel_config=FULL_SCHEDULE_CONFIG)
+
+        assert [len(shard["micro_batch_indices"]) for shard in shards] == [2, 2]
+        rows = [
+            (row, mask) for shard in shards for row, mask in zip(shard["partition"], shard["loss_masks"], strict=True)
+        ]
+        assert sorted(row for row, mask in rows if any(mask)) == [0, 1, 2]
+        padding = [(row, mask) for row, mask in rows if not any(mask)]
+        assert padding == [(1, [0] * 7)]
+        # the caller's data keeps its masks
+        assert data["loss_masks"][1] == [1] * 7
+
     def test_dynamic_gbs_multi_step(self):
         """16 samples with dynamic_global_batch_size=8 -> 2 steps."""
         args = make_args(balance_data=False, micro_batch_size=2, use_dynamic_batch_size=False)
