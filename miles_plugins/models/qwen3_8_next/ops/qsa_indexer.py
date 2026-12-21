@@ -5,6 +5,7 @@ Runs on the full-attention layers and picks, per query token, which
 """
 
 import math
+import os
 
 import torch
 from megatron.core.extensions.transformer_engine import TELinear
@@ -128,6 +129,15 @@ def packed_block_causal_mask(query_positions: Tensor, layout: PackedBlockLayout,
     return (blocks >= lo) & (blocks < first_invalid)
 
 
+class _LayoutRows:
+    """Rows ``[start, end)`` of a PackedBlockLayout: the per-token fields the selection reads."""
+
+    def __init__(self, layout: PackedBlockLayout, start: int, end: int):
+        self.num_blocks = layout.num_blocks
+        self.token_block_start = layout.token_block_start[start:end]
+        self.token_start = layout.token_start[start:end]
+
+
 class Qwen38NextQSAIndexer(MegatronModule):
     """Selects the sparse-attention budget for one full-attention layer."""
 
@@ -225,6 +235,25 @@ class Qwen38NextQSAIndexer(MegatronModule):
             layout = PackedBlockLayout(cu_seqlens, positions, self.compress_ratio)
 
         q, block_k = self.project_qk(hidden_states, positions, rotary_pos_emb, layout=layout)
+
+        # Score and select in chunks of query rows. Scoring all rows at once builds a [T, T / compress_ratio,
+        # n_heads] fp32 tensor (~4 * T^2 bytes: 17 GB at 65k tokens, 275 GB at 262k) on every GPU. Each row's
+        # selection depends only on that row, and no gradient flows through the top-k indices, so chunking under
+        # no_grad selects the same tokens with bounded memory. QSA_INDEXER_CHUNK_ELEMS sets the score elements per chunk.
+        total = q.shape[0]
+        width = min(min(self.block_topk, block_k.shape[0]) * self.compress_ratio, self.token_topk)
+        budget = int(os.environ.get("QSA_INDEXER_CHUNK_ELEMS", 1 << 28))
+        chunk = max(256, budget // max(1, block_k.shape[0] * self.n_heads))
+        out = torch.empty(total, width, dtype=torch.int32, device=q.device)
+        with torch.no_grad():
+            for start in range(0, total, chunk):
+                end = min(total, start + chunk)
+                rows = None if layout is None else _LayoutRows(layout, start, end)
+                out[start:end] = self._select_rows(q[start:end], block_k, positions[start:end], rows)
+        return out
+
+    def _select_rows(self, q: Tensor, block_k: Tensor, positions: Tensor, layout) -> Tensor:
+        """Selection for a block of query rows; same ops as scoring all rows at once."""
         logits = self.score_blocks(q, block_k, positions, layout=layout)
 
         k = min(self.block_topk, logits.shape[-1])

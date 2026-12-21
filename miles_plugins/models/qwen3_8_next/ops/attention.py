@@ -160,11 +160,19 @@ class Qwen38NextAttention(SelfAttention):
         num_blocks = layout.num_blocks
 
         sel_bitmap = torch.zeros(seq, num_blocks, dtype=torch.uint8, device=selection.device)
-        valid = selection >= 0
-        if bool(valid.any()):
-            rows = torch.arange(seq, device=selection.device).unsqueeze(1).expand_as(selection)
-            blk = blk_base.unsqueeze(1).long() + (selection - tok_base.unsqueeze(1)).div(ratio, rounding_mode="floor")
-            sel_bitmap[rows[valid], blk[valid].long().clamp_(0, num_blocks - 1)] = 1
+        # Scatter in chunks of rows: the int64 index temporaries are [rows, budget] each (~4 GB per tensor at
+        # 262k tokens if done at once). Setting bits is idempotent, so the bitmap is the same.
+        step = max(1024, (1 << 24) // max(1, selection.shape[1]))
+        for start in range(0, seq, step):
+            end = min(seq, start + step)
+            sel = selection[start:end]
+            valid = sel >= 0
+            if bool(valid.any()):
+                rows = torch.arange(start, end, device=selection.device).unsqueeze(1).expand_as(sel)
+                blk = blk_base[start:end].unsqueeze(1).long() + (sel - tok_base[start:end].unsqueeze(1)).div(
+                    ratio, rounding_mode="floor"
+                )
+                sel_bitmap[rows[valid], blk[valid].long().clamp_(0, num_blocks - 1)] = 1
         lo = tok_base
         hi = (positions + seq_start).to(torch.int32)
         block_first = layout.block_first_token.to(torch.int32)
