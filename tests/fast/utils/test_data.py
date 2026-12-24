@@ -361,10 +361,14 @@ class TestProcessRolloutData:
         covered = [i for shard in shards for i in shard["sample_indices"]]
         assert sorted(covered) == list(range(_NUM_SAMPLES))
 
-    def test_singleton_batch_raises_when_equal_counts_cannot_be_aligned(self) -> None:
-        """256 indivisible micro-batches cannot be distributed equally over 3 cells."""
-        with pytest.raises(AssertionError, match="maximal splitting"):
-            _shards_of_every_rank(raw=_singleton_batch())
+    def test_singleton_batch_is_padded_to_equal_counts_over_the_cells(self) -> None:
+        """256 indivisible micro-batches don't split over 3 cells: two zero-loss copies of a row pad the step to 258."""
+        shards = _shards_of_every_rank(raw=_singleton_batch())
+
+        assert [shard["num_microbatches"] for shard in shards] == [[86]] * _DP_SIZE
+        assert sum(len(shard["tokens"]) for shard in shards) == _NUM_SAMPLES + 2
+        padding = [mask for shard in shards for mask in shard["loss_masks"] if not any(mask)]
+        assert len(padding) == 2
 
     def test_every_cell_denominates_by_the_global_rollout_count(self):
         """Loss, LR and metrics divide by num_rollouts, which must not shrink with the cell count."""
