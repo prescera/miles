@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import dataclasses
 import gc
 import logging
@@ -582,9 +584,13 @@ def run_forward_backward_pass(
                 forward_kwargs.update(x)
             forward_kwargs.update(lm_head_kwargs)
 
-            output_tensor = model(
-                **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
-            )
+            # Opt-in: saved activations (with full recompute, the checkpointed layer inputs of every micro-batch in
+            # flight) go to pinned host memory until their backward, instead of staying on the GPU.
+            offload = os.environ.get("MILES_SAVE_ACTIVATIONS_ON_CPU") == "1" and not forward_only
+            with torch.autograd.graph.save_on_cpu(pin_memory=True) if offload else nullcontext():
+                output_tensor = model(
+                    **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
+                )
             if lm_head is not None:
                 batch["lm_head"] = lm_head
 

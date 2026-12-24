@@ -485,24 +485,29 @@ def split_train_data_by_dp_scheduled_raw(
 
     num_scheduled_rows = sum(len(partition) for partition in partitions)
     num_trained_rows = sum(len(partition) for partition in trained_partitions)
+    num_padding_rows = sum(len(positions) for positions in schedule.padding_positions)
     logger.info(
         f"Rollout-side DP schedule: num_samples={len(total_lengths)}, "
         f"num_rollouts={schedule.num_rollouts}, num_microbatches={schedule.num_microbatches}, "
         f"rows_without_gradient={len(rows_without_gradient)} "
         f"({sum(total_lengths[row] for row in rows_without_gradient)} tokens), "
         f"num_trained_rows={num_trained_rows}, num_trained_rollouts={schedule.num_trained_rollouts}, "
-        f"num_score_only_rows={num_scheduled_rows - num_trained_rows}"
+        f"num_score_only_rows={num_scheduled_rows - num_trained_rows}, num_padding_rows={num_padding_rows}"
     )
 
     shards = _package_shards(args, data, partitions)
     for rank, shard in enumerate(shards):
+        # a padding row repeats a real row; with no loss mask it adds nothing to the loss, and its rollout's
+        # rollout_mask_sums (the per-rollout denominator) was computed from the real rows only
+        for position in schedule.padding_positions[rank]:
+            shard["loss_masks"][position] = [0] * len(shard["loss_masks"][position])
         shard["num_microbatches"] = schedule.num_microbatches
         shard["micro_batch_indices"] = schedule.micro_batch_indices[rank]
         shard["num_rollouts"] = schedule.num_rollouts
         shard["num_trained_rollouts"] = schedule.num_trained_rollouts
         shard["num_score_only_microbatches"] = schedule.num_score_only_microbatches
         shard["num_scored_rollouts"] = schedule.num_scored_rollouts
-        if num_trained_rows < len(total_lengths):
+        if num_trained_rows - num_padding_rows < len(total_lengths):
             shard["trained_seq_lens"] = [total_lengths[row] for partition in trained_partitions for row in partition]
     return shards
 
