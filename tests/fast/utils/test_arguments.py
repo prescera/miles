@@ -1281,6 +1281,13 @@ def test_sampling_support_arguments_fail_closed(extra, message):
         miles_validate_args(args)
 
 
+def test_fused_lm_head_replays_the_sampling_support():
+    args = _fused_lm_head_args(["--rollout-top-p", "0.95", "--rollout-top-k", "32"])
+    args.train_backend = "megatron"
+    args.use_sampling_support_replay = True  # derived by miles_validate_args
+    validate_log_probs_backend_args(args)
+
+
 @pytest.mark.parametrize(
     ("extra", "vocab_size", "message"),
     [

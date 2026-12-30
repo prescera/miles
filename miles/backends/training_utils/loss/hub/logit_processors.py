@@ -220,7 +220,7 @@ def get_log_probs_and_entropy(
                 )
     if args.log_probs_backend in ("fused", "fused_lm_head"):
         assert (
-            rollout_sampling_mask is None
+            rollout_sampling_mask is None or args.log_probs_backend == "fused_lm_head"
         ), f"--log-probs-backend {args.log_probs_backend} does not take a sampling mask"
         assert (lm_head is not None) == (args.log_probs_backend == "fused_lm_head"), "fused_lm_head needs the lm_head"
         res = _fused_log_probs_and_entropy(
@@ -233,6 +233,7 @@ def get_log_probs_and_entropy(
             entropy_requires_grad=entropy_requires_grad,
             max_seq_lens=max_seq_lens,
             lm_head=lm_head,
+            rollout_sampling_mask=rollout_sampling_mask,
         )
     else:
         res = _torch_log_probs_and_entropy(
@@ -436,13 +437,16 @@ def _fused_log_probs_and_entropy(
     entropy_requires_grad: bool,
     max_seq_lens: list[int] | None,
     lm_head: LMHead | None,
+    rollout_sampling_mask: Sequence[RolloutSamplingMask] | None,
 ) -> dict[str, list[torch.Tensor]]:
     """All samples' response rows through one ``fused_log_probs_and_entropy`` call. With ``lm_head``,
     ``logits`` is the output layer's input and ``fused_lm_head_log_probs_and_entropy`` projects the scored
-    rows a tile at a time."""
+    rows a tile at a time; ``rollout_sampling_mask`` then normalizes the log-probs over each token's support."""
     # imported here: the op needs triton, which not every host that imports the losses has
     from miles.backends.training_utils.loss.hub.fused_log_probs import (
+        SamplingSupport,
         fused_lm_head_log_probs_and_entropy,
+        fused_lm_head_support_log_probs,
         fused_log_probs_and_entropy,
     )
 
@@ -453,13 +457,15 @@ def _fused_log_probs_and_entropy(
         total_lengths=total_lengths,
         response_lengths=response_lengths,
         max_seq_lens=max_seq_lens,
-        include_response_indices=False,
+        include_response_indices=rollout_sampling_mask is not None,
     )
-    row_ranges, targets, lengths = [], [], []
-    for sample_ranges, tokens_chunk, _ in layout:
+    row_ranges, targets, lengths, supports = [], [], [], []
+    for sample_index, (sample_ranges, tokens_chunk, response_indices) in enumerate(layout):
         row_ranges.extend(sample_ranges)
         targets.append(tokens_chunk)
         lengths.append(tokens_chunk.size(0))
+        if rollout_sampling_mask is not None:
+            supports.append(rollout_sampling_mask[sample_index]._select_masks(response_indices))
     device = flat_output.device
     # built on the CPU and copied once: one arange kernel per run would be hundreds of tiny launches;
     # from pinned memory the copy queues behind the model forward instead of waiting for it to finish
@@ -475,14 +481,23 @@ def _fused_log_probs_and_entropy(
         with_entropy=with_entropy,
         entropy_requires_grad=entropy_requires_grad,
     )
-    if lm_head is not None:
-        log_probs, entropy = fused_lm_head_log_probs_and_entropy(
+    tile_rows = args.log_probs_chunk_size if args.log_probs_chunk_size > 0 else DEFAULT_LM_HEAD_TILE_ROWS
+    if rollout_sampling_mask is not None:
+        log_probs, entropy = fused_lm_head_support_log_probs(
             flat_output,
             lm_head.project,
             rows,
             all_targets,
-            tile_rows=args.log_probs_chunk_size if args.log_probs_chunk_size > 0 else DEFAULT_LM_HEAD_TILE_ROWS,
+            SamplingSupport(
+                ids=torch.cat([ids for ids, _ in supports]).to(device),
+                lengths=torch.cat([support_lengths for _, support_lengths in supports]),
+            ),
+            tile_rows=tile_rows,
             **common,
+        )
+    elif lm_head is not None:
+        log_probs, entropy = fused_lm_head_log_probs_and_entropy(
+            flat_output, lm_head.project, rows, all_targets, tile_rows=tile_rows, **common
         )
     else:
         log_probs, entropy = fused_log_probs_and_entropy(
