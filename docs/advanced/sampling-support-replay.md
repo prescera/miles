@@ -60,6 +60,8 @@ Miles rejects configurations that it cannot replay faithfully:
   transformations.
 - `--recompute-logprobs-via-prefill` is incompatible because that path does not
   preserve the per-token support.
+- `--log-probs-backend fused` does not take a sampling support; use `torch`, or
+  `fused_lm_head` for long sequences, which never holds the full logits.
 - The selected router must preserve `return_sampling_mask`, `return_flat_raw_sampling_mask`
   and `return_flat_raw_sampling_mask_b64`. The Miles router
   forwards raw request bodies. The native SGLang router requires typed chat and

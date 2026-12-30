@@ -10,6 +10,9 @@ up to the order NCCL adds more than two shards.
 
 ``fused_lm_head_log_probs_and_entropy`` computes the same from the output layer's input, projecting a tile
 of rows at a time under activation checkpointing, so the logits never exist beyond one tile.
+
+``fused_lm_head_support_log_probs`` scores each target over its rollout sampling support (the tokens top-p /
+top-k kept). That score reads only the support's logits, so it needs no vocab-sized mask.
 """
 
 from collections.abc import Callable
@@ -149,6 +152,121 @@ def fused_lm_head_log_probs_and_entropy(
     ]
     log_probs = torch.cat([log_probs for log_probs, _ in tiles])
     return log_probs, (torch.cat([entropy for _, entropy in tiles]) if with_entropy else None)
+
+
+@dataclass(frozen=True)
+class SamplingSupport:
+    """The token ids the rollout sampler could emit at each scored row, in CSR form."""
+
+    ids: Tensor  # [nnz] global token ids on the logits' device, all rows' supports concatenated
+    lengths: Tensor  # [R] support sizes, on the CPU
+
+    def split(self, tile_rows: int) -> list["SamplingSupport"]:
+        """Per tile of ``tile_rows`` rows, like ``rows.split(tile_rows)``."""
+        lengths = self.lengths.split(tile_rows)
+        ids = self.ids.split([int(tile.sum()) for tile in lengths])
+        return [SamplingSupport(ids=i, lengths=n) for i, n in zip(ids, lengths, strict=True)]
+
+
+def fused_lm_head_support_log_probs(
+    hidden: Tensor,
+    project: Callable[[Tensor], Tensor],
+    rows: Tensor,
+    targets: Tensor,
+    support: SamplingSupport,
+    *,
+    tp_group: dist.ProcessGroup | None,
+    vocab_size: int | None = None,
+    temperature: float = 1.0,
+    with_entropy: bool = False,
+    entropy_requires_grad: bool = True,
+    tile_rows: int,
+) -> tuple[Tensor, Tensor | None]:
+    """``fused_lm_head_log_probs_and_entropy`` with the targets scored over ``support``.
+
+    The entropy stays over the full vocabulary, as in the torch backend.
+    """
+    assert support.lengths.numel() == rows.numel(), f"{support.lengths.numel()} supports vs {rows.numel()} rows"
+
+    def tile_log_probs(hidden: Tensor, row_tile: Tensor, target_tile: Tensor, tile: SamplingSupport):
+        logits = project(hidden.index_select(0, row_tile))
+        log_probs = support_log_probs(logits, target_tile, tile, tp_group=tp_group, temperature=temperature)
+        entropy = None
+        if with_entropy:
+            _, entropy = fused_log_probs_and_entropy(
+                logits,
+                torch.arange(logits.size(0), device=logits.device),
+                target_tile,
+                tp_group=tp_group,
+                vocab_size=vocab_size,
+                temperature=temperature,
+                with_entropy=True,
+                entropy_requires_grad=entropy_requires_grad,
+                inplace_backward=False,  # the support score's backward shares these logits
+            )
+        return log_probs, entropy
+
+    tiles = [
+        checkpoint(tile_log_probs, hidden, row_tile, target_tile, tile, use_reentrant=False)
+        for row_tile, target_tile, tile in zip(
+            rows.split(tile_rows), targets.split(tile_rows), support.split(tile_rows), strict=True
+        )
+    ]
+    log_probs = torch.cat([log_probs for log_probs, _ in tiles])
+    return log_probs, (torch.cat([entropy for _, entropy in tiles]) if with_entropy else None)
+
+
+def support_log_probs(
+    logits: Tensor,
+    targets: Tensor,
+    support: SamplingSupport,
+    *,
+    tp_group: dist.ProcessGroup | None,
+    temperature: float = 1.0,
+) -> Tensor:
+    """Fp32 ``[R]`` log-probs of ``targets`` under a softmax over each row's ``support`` only.
+
+    ``logits`` is ``[R, V / TP]``, split over ``tp_group``. A target outside its support scores -inf.
+    """
+    n_rows, shard_size = logits.shape
+    start = dist.get_rank(tp_group) * shard_size if tp_group is not None else 0
+    lengths = support.lengths.to(logits.device, dtype=torch.long)
+    row = torch.repeat_interleave(torch.arange(n_rows, device=logits.device), lengths, output_size=support.ids.numel())
+    ids = support.ids.long()
+    in_shard = (ids >= start) & (ids < start + shard_size)
+    row, ids = row[in_shard], ids[in_shard]
+    is_target = ids == targets.long()[row]
+    values = logits[row, ids - start].float()
+    if temperature > 0 and temperature != 1.0:
+        values = values / temperature
+    return _SupportLogProbs.apply(values, row, is_target, n_rows, tp_group)
+
+
+class _SupportLogProbs(torch.autograd.Function):
+    """``log_softmax`` over ragged rows whose entries are split over ``tp_group``, at one target per row."""
+
+    @staticmethod
+    def forward(ctx, values, row, is_target, n_rows, tp_group):
+        reduce_over_tp = tp_group is not None and dist.get_world_size(tp_group) > 1
+        row_max = values.new_full((n_rows,), float("-inf")).scatter_reduce_(0, row, values, "amax")
+        if reduce_over_tp:
+            dist.all_reduce(row_max, op=dist.ReduceOp.MAX, group=tp_group)
+        d = values - row_max[row]
+        sums = values.new_zeros(n_rows, 3)
+        sums.index_add_(0, row, torch.stack([d.exp(), d * is_target, is_target.to(d.dtype)], dim=1))
+        if reduce_over_tp:
+            dist.all_reduce(sums, group=tp_group)
+        log_sum_exp = sums[:, 0].log()
+        log_probs = torch.where(sums[:, 2] > 0, sums[:, 1] - log_sum_exp, float("-inf"))
+        ctx.save_for_backward(d - log_sum_exp[row], row, is_target)
+        return log_probs
+
+    @staticmethod
+    def backward(ctx, grad):
+        entry_log_probs, row, is_target = ctx.saved_tensors
+        # d log p_y / d x_j = 1[j = y] - p_j, with 1 - p_y from expm1 for a confident target
+        slope = torch.where(is_target, -torch.expm1(entry_log_probs), -entry_log_probs.exp())
+        return grad[row] * slope, None, None, None, None
 
 
 def _softmax_stats(logits, rows, targets, options: _FusedOptions) -> kernels.SoftmaxStats:
